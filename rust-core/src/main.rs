@@ -123,15 +123,15 @@ struct Config {
 impl Config {
     fn from_env() -> Self {
         let uuid = env::var("UUID").unwrap_or_else(|_| "f6583d06-2ef1-4c1c-9914-6a886679b55e".to_string());
-        let domain = env::var("DOMAIN").unwrap_or_else(|_| "anivryxbothosting.cnav.cn.eu.org".to_string());
+        let domain = env::var("DOMAIN").unwrap_or_else(|_| "plugged.gl.edu.eu.org".to_string());
         let sub_path = env::var("SUB_PATH").unwrap_or_else(|_| "hello-word".to_string());
-        let name = env::var("NAME").unwrap_or_else(|_| "anivryxbothosting".to_string());
+        let name = env::var("NAME").unwrap_or_else(|_| "plugged".to_string());
         
         // 格式化 WS 路径，去掉首尾斜杠，保证后续拼接统一
         let raw_ws = env::var("WSPATH").unwrap_or_else(|_| uuid[..8.min(uuid.len())].to_string());
         let ws_path = raw_ws.trim_matches('/').to_string();
 
-        let mut port = 3000u16;
+        let mut port = 43871u16;
         for key in ["SERVER_PORT", "PORT"] {
             if let Ok(v) = env::var(key) {
                 let v = v.trim();
@@ -146,7 +146,7 @@ impl Config {
             }
         }
         let debug = env::var("DEBUG").unwrap_or_default().to_lowercase() == "true";
-        let cloudflared_token = env::var("CLOUDFLARED_TOKEN").unwrap_or_else(|_| "eyJhIjoiZDZlNGIzNDY3N2MzNjljOTViODM3YTcxNWFjZWNjYzciLCJ0IjoiZjljMDM3ODEtYzEzMy00MmYwLWJjYjktNDQ0MjE2MDA2NzgxIiwicyI6Ik5XVTBNRFkwTURZdE1EZzBaQzAwTkRNMExUZzFNVEV0WldOaU56ZGxZVEptT0dZMCJ9".to_string());
+        let cloudflared_token = env::var("CLOUDFLARED_TOKEN").unwrap_or_else(|_| "eyJhIjoiZDBlYWQ3NWY5MWNmMDJiNTM2MjAwNTZiMzc3ZWMwNmQiLCJ0IjoiZTZlOTA0NGItZmQ3NC00NzMyLThlYWItMmZmZjg2MGRlYWY5IiwicyI6Ik1UY3hNR1V6T0RndFpqWXdZUzAwTXpWakxUZzFaamt0WTJWbVl6Tm1NekV3WmprdyJ9".to_string());
 
         let reality_pubkey = env::var("REALITY_PUBKEY").unwrap_or_default();
         let reality_port = env::var("REALITY_PORT").ok().and_then(|v| v.parse::<u16>().ok());
