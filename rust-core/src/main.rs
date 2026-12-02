@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, TcpListener},
     os::unix::fs::PermissionsExt,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use axum::{
@@ -105,6 +105,19 @@ const BLOCKED_DOMAINS: &[&str] = &[
     "testmy.net", "bandwidth.place", "speed.io", "librespeed.org", "speedcheck.org",
 ];
 
+/// 全局复用的 HTTP Client，自带连接池，避免每次请求重建
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 struct Config {
     uuid: String,
     domain: String,
@@ -172,27 +185,11 @@ impl Config {
 
 struct AppState {
     config: Config,
-    current_domain: std::sync::Mutex<String>,
-    current_port: std::sync::Mutex<u16>,
-    tls: std::sync::Mutex<String>,
-    isp: std::sync::Mutex<String>,
 }
 
 impl AppState {
     fn new(config: Config) -> Self {
-        let domain = config.domain.clone();
-        let (tls, port) = if domain.is_empty() || domain == "your-domain.com" {
-            ("none".to_string(), config.port)
-        } else {
-            ("tls".to_string(), 443)
-        };
-        Self {
-            config,
-            current_domain: std::sync::Mutex::new(domain.clone()),
-            current_port: std::sync::Mutex::new(port),
-            tls: std::sync::Mutex::new(tls),
-            isp: std::sync::Mutex::new("Unknown".to_string()),
-        }
+        Self { config }
     }
 }
 
@@ -209,10 +206,33 @@ fn find_available_port(start: u16) -> Option<u16> {
     None
 }
 
-fn is_blocked_domain(host: &str) -> bool {
-    let host_lower = host.to_lowercase();
+/// 检查域名是否被屏蔽（无堆分配版本）
+fn is_blocked_domain_fast(host: &str) -> bool {
+    // 快速路径：ASCII 小写可直接比较，避免 to_lowercase 分配
+    let host_bytes = host.as_bytes();
     BLOCKED_DOMAINS.iter().any(|blocked| {
-        host_lower == *blocked || host_lower.ends_with(&format!(".{}", blocked))
+        let b = blocked.as_bytes();
+        // 精确匹配（ASCII case-insensitive）
+        if host_bytes.len() == b.len()
+            && host_bytes
+                .iter()
+                .zip(b)
+                .all(|(h, d)| h.eq_ignore_ascii_case(d))
+        {
+            return true;
+        }
+        // 后缀匹配：host 以 ".{blocked}" 结尾
+        let prefix_len = b.len() + 1; // +1 for '.'
+        if host_bytes.len() > prefix_len
+            && host_bytes[host_bytes.len() - prefix_len] == b'.'
+            && host_bytes[host_bytes.len() - b.len()..]
+                .iter()
+                .zip(b)
+                .all(|(h, d)| h.eq_ignore_ascii_case(d))
+        {
+            return true;
+        }
+        false
     })
 }
 
@@ -220,7 +240,7 @@ async fn resolve_host(host: &str) -> String {
     if host.parse::<IpAddr>().is_ok() {
         return host.to_string();
     }
-    let client = reqwest::Client::new();
+    let client = http_client();
     let url = format!("https://dns.google/resolve?name={}&type=A", host);
     if let Ok(Ok(resp)) = timeout(Duration::from_secs(5), client.get(&url).send()).await {
         if resp.status().is_success() {
@@ -241,7 +261,7 @@ async fn resolve_host(host: &str) -> String {
 }
 
 async fn get_isp() -> String {
-    let client = reqwest::Client::new();
+    let client = http_client();
     if let Ok(Ok(resp)) = timeout(Duration::from_secs(3), client.get("https://api.ip.sb/geoip")
         .header("User-Agent", "Mozilla/5.0").send()).await
     {
@@ -269,7 +289,7 @@ async fn get_isp() -> String {
 
 async fn get_ip_info(config: &Config) -> (String, String, u16) {
     if config.domain.is_empty() || config.domain == "your-domain.com" {
-        let client = reqwest::Client::new();
+        let client = http_client();
         if let Ok(Ok(resp)) = timeout(Duration::from_secs(5), client.get("https://api-ipv4.ip.sb/ip").send()).await {
             if resp.status().is_success() {
                 if let Ok(ip) = resp.text().await {
@@ -286,40 +306,52 @@ async fn get_ip_info(config: &Config) -> (String, String, u16) {
 
 // ==================== 协议解析 ====================
 
+// Trojan WS 协议：sha224(uuid)(56) + \r\n + atyp + host + port(2)
+// 返回的 offset 是完整头部字节数，指向剩余数据起始
 fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
     if data.len() < 58 {
         return None;
     }
     let received_hash = std::str::from_utf8(&data[..56]).ok()?;
-    let mut hasher1 = Sha224::new();
-    hasher1.update(uuid.replace('-', "").as_bytes());
-    let expected1 = hex::encode(hasher1.finalize());
-    let mut hasher2 = Sha224::new();
-    hasher2.update(uuid.as_bytes());
-    let expected2 = hex::encode(hasher2.finalize());
-    if received_hash != expected1 && received_hash != expected2 {
+    let expected = trojan_uuid_hash(uuid);
+    if received_hash != expected {
         return None;
     }
     let mut offset = 56usize;
+    // 跳过 \r\n
     if data.len() >= offset + 2 && &data[offset..offset + 2] == b"\r\n" {
         offset += 2;
     }
-    if offset >= data.len() || data[offset] != 1 {
-        return None;
-    }
-    offset += 1;
     if offset >= data.len() {
         return None;
     }
-    let atyp = data[offset];
-    offset += 1;
+    // hash + CRLF 之后直接是 SOCKS5 风格的 atyp + host + port
+    parse_socks5_request(&data[offset..]).map(|(host, port, socks5_off)| {
+        (host, port, offset + socks5_off)
+    })
+}
+
+fn trojan_uuid_hash(uuid: &str) -> String {
+    let mut hasher = Sha224::new();
+    hasher.update(uuid.replace('-', "").as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+// 解析 Socks5 风格的请求：ATYP + Host + Port (16-bit BE)
+// 返回值中的 offset 是相对传入 data 的偏移（指向 host/port 之后的剩余数据）
+fn parse_socks5_request(data: &[u8]) -> Option<(String, u16, usize)> {
+    if data.is_empty() {
+        return None;
+    }
+    let atyp = data[0];
+    let mut offset = 1usize;
     let (host, new_offset) = match atyp {
-        1 => {
+        1 => { // IPv4
             if offset + 4 > data.len() { return None; }
             let ip = format!("{}.{}.{}.{}", data[offset], data[offset + 1], data[offset + 2], data[offset + 3]);
             (ip, offset + 4)
         }
-        3 => {
+        3 => { // 域名
             if offset >= data.len() { return None; }
             let len = data[offset] as usize;
             offset += 1;
@@ -327,7 +359,7 @@ fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)>
             let domain = String::from_utf8_lossy(&data[offset..offset + len]).to_string();
             (domain, offset + len)
         }
-        4 => {
+        4 => { // IPv6
             if offset + 16 > data.len() { return None; }
             let mut ip = String::new();
             for i in 0..8 {
@@ -344,15 +376,13 @@ fn parse_trojan_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)>
     }
     let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
     offset += 2;
-    if data.len() >= offset + 2 && &data[offset..offset + 2] == b"\r\n" {
-        offset += 2;
-    }
     Some((host, port, offset))
 }
 
-// VLESS 完整解析机制
+// VLESS 协议：ver(0) + uuid(16) + addons_len(1) + addons + cmd(1) + atyp(1) + host + port(2)
+// 返回的 offset 是完整头部字节数（包含 ver/uuid/addons/cmd/socks5 头），指向剩余数据起始
 fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
-    if data.len() < 22 || data[0] != 0 {
+    if data.len() < 19 || data[0] != 0 {
         return None;
     }
     let uuid_bytes = match uuid::Uuid::parse_str(uuid) {
@@ -363,103 +393,35 @@ fn parse_vless_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
         return None;
     }
     let addons_len = data[17] as usize;
-    let offset = 18 + addons_len;
-    if offset >= data.len() {
+    // 18 = ver(1) + uuid(16) + addons_len(1)
+    let cmd_offset = 18 + addons_len;
+    if cmd_offset >= data.len() {
         return None;
     }
-    let cmd = data[offset];
-    if cmd != 1 { // 仅处理 TCP (1)
+    let cmd = data[cmd_offset];
+    if cmd != 1 { // 仅处理 TCP (cmd=1)
         return None;
     }
-    let mut offset = offset + 1;
-    if offset + 2 > data.len() {
+    // socks5 头紧跟 cmd 之后
+    let socks5_offset = cmd_offset + 1;
+    if socks5_offset >= data.len() {
         return None;
     }
-    let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
-    offset += 2;
-
-    if offset >= data.len() {
-        return None;
-    }
-    let atyp = data[offset];
-    offset += 1;
-
-    let (host, new_offset) = match atyp {
-        1 => { // IPv4
-            if offset + 4 > data.len() { return None; }
-            let ip = format!("{}.{}.{}.{}", data[offset], data[offset+1], data[offset+2], data[offset+3]);
-            (ip, offset + 4)
-        }
-        2 => { // Domain
-            if offset >= data.len() { return None; }
-            let len = data[offset] as usize;
-            offset += 1;
-            if offset + len > data.len() { return None; }
-            let domain = String::from_utf8_lossy(&data[offset..offset+len]).to_string();
-            (domain, offset + len)
-        }
-        3 => { // IPv6
-            if offset + 16 > data.len() { return None; }
-            let mut ip = String::new();
-            for i in 0..8 {
-                if i > 0 { ip.push(':'); }
-                ip.push_str(&format!("{:02x}{:02x}", data[offset + i*2], data[offset + i*2 + 1]));
-            }
-            (ip, offset + 16)
-        }
-        _ => return None,
-    };
-
-    Some((host, port, new_offset))
+    parse_socks5_request(&data[socks5_offset..]).map(|(host, port, socks5_off)| {
+        // 完整已消费长度 = socks5_offset + socks5_off
+        (host, port, socks5_offset + socks5_off)
+    })
 }
 
 fn parse_shadowsocks_request(data: &[u8]) -> Option<(String, u16, usize)> {
-    if data.is_empty() {
-        return None;
-    }
-    let atyp = data[0];
-    let mut offset = 1usize;
-    let (host, new_offset) = match atyp {
-        1 => { // IPv4
-            if offset + 4 > data.len() { return None; }
-            let ip = format!("{}.{}.{}.{}", data[offset], data[offset+1], data[offset+2], data[offset+3]);
-            (ip, offset + 4)
-        }
-        3 => { // 域名
-            if offset >= data.len() { return None; }
-            let len = data[offset] as usize;
-            offset += 1;
-            if offset + len > data.len() { return None; }
-            let domain = String::from_utf8_lossy(&data[offset..offset+len]).to_string();
-            (domain, offset + len)
-        }
-        4 => { // IPv6
-            if offset + 16 > data.len() { return None; }
-            let mut ip = String::new();
-            for i in 0..8 {
-                if i > 0 { ip.push(':'); }
-                ip.push_str(&format!("{:02x}{:02x}", data[offset + i*2], data[offset + i*2 + 1]));
-            }
-            (ip, offset + 16)
-        }
-        _ => return None,
-    };
-    offset = new_offset;
-    if offset + 2 > data.len() {
-        return None;
-    }
-    let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
-    offset += 2;
-    Some((host, port, offset))
+    parse_socks5_request(data)
 }
 
-// 兼容版 VMess 简易 Header 解析
+// VMESS 协议：ver(1) + uuid(16) + aid(4) + cmd(1) + atyp(1) + host + port(2)
+// 注意：标准 VMESS 实际使用 AES 加密，这里仅处理明文/无加密变体（部分客户端的 WS 场景）
+// 返回的 offset 是完整头部字节数，指向剩余数据起始
 fn parse_vmess_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> {
-    if data.len() < 25 {
-        return None;
-    }
-    let ver = data[0];
-    if ver != 1 {
+    if data.len() < 25 || data[0] != 1 {
         return None;
     }
     let uuid_bytes = match uuid::Uuid::parse_str(uuid) {
@@ -469,70 +431,87 @@ fn parse_vmess_request(data: &[u8], uuid: &str) -> Option<(String, u16, usize)> 
     if data[1..17] != uuid_bytes {
         return None;
     }
-    let mut offset = 1 + 16 + 4;
-    if offset >= data.len() { return None; }
-    let cmd = data[offset];
-    offset += 1;
-    if cmd != 1 { return None; }
-
-    if offset >= data.len() { return None; }
-    let atyp = data[offset];
-    offset += 1;
-
-    let (host, new_offset) = match atyp {
-        1 => {
-            if offset + 4 > data.len() { return None; }
-            let ip = format!("{}.{}.{}.{}", data[offset], data[offset+1], data[offset+2], data[offset+3]);
-            (ip, offset + 4)
-        }
-        2 => {
-            if offset >= data.len() { return None; }
-            let len = data[offset] as usize;
-            offset += 1;
-            if offset + len > data.len() { return None; }
-            let dom = String::from_utf8_lossy(&data[offset..offset+len]).to_string();
-            (dom, offset + len)
-        }
-        3 => {
-            if offset + 16 > data.len() { return None; }
-            let mut ip = String::new();
-            for i in 0..8 {
-                if i > 0 { ip.push(':'); }
-                ip.push_str(&format!("{:02x}{:02x}", data[offset+i*2], data[offset+i*2+1]));
-            }
-            (ip, offset + 16)
-        }
-        _ => return None,
-    };
-    offset = new_offset;
-    if offset + 2 > data.len() {
+    // 21 = ver(1) + uuid(16) + aid(4)
+    let cmd_offset = 21;
+    if cmd_offset >= data.len() {
         return None;
     }
-    let port = u16::from_be_bytes([data[offset], data[offset+1]]);
-    offset += 2;
-    Some((host, port, offset))
+    if data[cmd_offset] != 1 { // cmd=1 (TCP)
+        return None;
+    }
+    // socks5 头紧跟 cmd 之后
+    let socks5_offset = cmd_offset + 1;
+    if socks5_offset >= data.len() {
+        return None;
+    }
+    parse_socks5_request(&data[socks5_offset..]).map(|(host, port, socks5_off)| {
+        // 完整已消费长度 = socks5_offset + socks5_off
+        (host, port, socks5_offset + socks5_off)
+    })
 }
 
 // ==================== 通用转发 ====================
 
 async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
-    if is_blocked_domain(&host) {
+    if is_blocked_domain_fast(&host) {
         println!("DEBUG - Blocked domain: {}", host);
+        let close_code = axum::extract::ws::CloseCode::new(4029).unwrap_or_else(|_| axum::extract::ws::CloseCode::from(4000));
+        let close_reason = Message::CloseFrameReason {
+            code: close_code,
+            reason: "blocked".into(),
+        };
+        let mut close_sent = false;
+        if ws.close(close_reason).await.is_ok() {
+            close_sent = true;
+        }
+        if !close_sent {
+            println!("DEBUG - failed to send close frame for blocked domain");
+        }
         return;
     }
+
     let resolved = resolve_host(&host).await;
-    let mut tcp = match TcpStream::connect((resolved.as_str(), port)).await {
-        Ok(s) => s,
-        Err(e) => {
+    let mut tcp = match timeout(Duration::from_secs(5), TcpStream::connect((resolved.as_str(), port))).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             println!("DEBUG - TCP connect failed: {}:{} err={}", host, port, e);
+            let close_code = axum::extract::ws::CloseCode::new(4501).unwrap_or_else(|_| axum::extract::ws::CloseCode::from(4501));
+            let close_reason = Message::CloseFrameReason {
+                code: close_code,
+                reason: "connect-failed".into(),
+            };
+            let mut close_sent = false;
+            if ws.close(close_reason).await.is_ok() {
+                close_sent = true;
+            }
+            if !close_sent {
+                println!("DEBUG - failed to send close frame after connect failure");
+            }
+            return;
+        }
+        Err(_) => {
+            println!("DEBUG - TCP connect timeout: {}:{}", host, port);
+            let close_code = axum::extract::ws::CloseCode::new(4501).unwrap_or_else(|_| axum::extract::ws::CloseCode::from(4501));
+            let _ = ws.close(Message::CloseFrameReason {
+                code: close_code,
+                reason: "connect-timeout".into(),
+            }).await;
             return;
         }
     };
+
+    // 禁用 Nagle 算法，降低小包延迟
+    let _ = tcp.set_nodelay(true);
 
     // 关键修正：确保发送首包后剩余的报文（如 TLS Client Hello）透明发送给目标 Server
     if !rest_data.is_empty() {
         if let Err(e) = tcp.write_all(rest_data).await {
             println!("DEBUG - Write initial rest_data failed: {}", e);
+            let close_code = axum::extract::ws::CloseCode::new(4501).unwrap_or_else(|_| axum::extract::ws::CloseCode::from(4501));
+            let _ = ws.close(Message::CloseFrameReason {
+                code: close_code,
+                reason: "write-failed".into(),
+            }).await;
             return;
         }
     }
@@ -542,23 +521,52 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
 
     let ws_to_tcp = async {
         while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(300), receiver.next()).await {
-            if let Message::Binary(data) = msg {
-                if tcp_write.write_all(&data).await.is_err() { break; }
+            match msg {
+                Message::Binary(data) => {
+                    if tcp_write.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Text(data) => {
+                    // 兼容部分客户端发送文本帧的极端情况
+                    if tcp_write.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Ping(data) => {
+                    let _ = sender.send(Message::Pong(data)).await;
+                }
+                Message::Pong(_) => {}
+                Message::Close(_) => {
+                    break;
+                }
             }
         }
+        // 发送 FIN：关闭 TCP 写侧
+        let _ = tcp_write.shutdown().await;
     };
 
     let tcp_to_ws = async {
-        let mut buf = vec![0u8; 16384];
+        let mut buf = vec![0u8; 65536];
         loop {
             match tcp_read.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    if sender.send(Message::Binary(buf[..n].to_vec())).await.is_err() { break; }
+                    if sender.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    println!("DEBUG - TCP read error: {}", e);
+                    break;
+                }
             }
         }
+        let close_code = axum::extract::ws::CloseCode::from(1011);
+        let _ = sender.send(Message::Close(Message::CloseFrameReason {
+            code: close_code,
+            reason: "tcp-closed".into(),
+        })).await;
     };
 
     let _ = tokio::join!(ws_to_tcp, tcp_to_ws);
@@ -568,62 +576,122 @@ async fn relay_tcp(ws: WebSocket, host: String, port: u16, rest_data: &[u8]) {
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
-    let first_msg = match timeout(Duration::from_secs(5), receiver.next()).await {
-        Ok(Some(Ok(Message::Binary(data)))) => {
-            println!("DEBUG - WS got binary, len={}", data.len());
-            data
-        }
-        other => {
-            println!("DEBUG - WS first msg unexpected: {:?}", other);
-            return;
-        }
-    };
 
-    // 1. VMESS 探测
-    if first_msg.len() > 24 && first_msg[0] == 1 {
-        if let Some((host, port, offset)) = parse_vmess_request(&first_msg, &state.config.uuid) {
-            println!("DEBUG - VMESS auth OK, target={}:{}", host, port);
-            let ws = sender.reunite(receiver).unwrap();
-            relay_tcp(ws, host, port, &first_msg[offset..]).await;
-            return;
-        }
-    }
+    // 部分客户端可能将首包拆分为多个 WebSocket 消息，因此先聚合连续 Binary 消息，
+    // 直到任一协议解析成功或达到上限。
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let first_msg_timeout = Duration::from_secs(5);
+    let next_msg_timeout = Duration::from_millis(200);
 
-    // 2. VLESS 探测 (VLESS Request Response Protocol)
-    if first_msg.len() > 21 && first_msg[0] == 0 {
-        if let Some((host, port, offset)) = parse_vless_request(&first_msg, &state.config.uuid) {
-            println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
-            // 按照协议，先回复 [0, 0] 确认建连成功
-            if sender.send(Message::Binary(vec![0, 0])).await.is_ok() {
+    'outer: loop {
+        let next = match timeout(
+            if buf.is_empty() { first_msg_timeout } else { next_msg_timeout },
+            receiver.next(),
+        )
+        .await
+        {
+            Ok(Some(Ok(Message::Binary(data)))) => data,
+            _ => break,
+        };
+        buf.extend_from_slice(&next);
+
+        let total_len = buf.len();
+
+        // VMESS：需要至少 25 字节
+        if total_len >= 25 {
+            if let Some((host, port, consumed)) = parse_vmess_request(&buf, &state.config.uuid) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - VMESS auth OK, target={}:{}", host, port);
                 let ws = sender.reunite(receiver).unwrap();
-                relay_tcp(ws, host, port, &first_msg[offset..]).await;
+                relay_tcp(ws, host, port, &rest).await;
+                return;
             }
-            return;
+        }
+
+        // Trojan：需要至少 58 字节
+        if total_len >= 58 {
+            if let Some((host, port, consumed)) = parse_trojan_request(&buf, &state.config.uuid) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - Trojan auth OK, target={}:{}", host, port);
+                let ws = sender.reunite(receiver).unwrap();
+                relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
+        }
+
+        // VLESS：需要至少 19 字节，首字节为 0
+        if total_len >= 19 && buf[0] == 0 {
+            if let Some((host, port, consumed)) = parse_vless_request(&buf, &state.config.uuid) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
+                let ws = sender.reunite(receiver).unwrap();
+                relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
+        }
+
+        // Shadowsocks：首字节为 atyp(1/3/4)，仅在 VMESS/Trojan/VLESS 不匹配时尝试
+        if !buf.is_empty() && [1u8, 3, 4].contains(&buf[0]) {
+            if let Some((host, port, consumed)) = parse_shadowsocks_request(&buf) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - SS target={}:{}", host, port);
+                let ws = sender.reunite(receiver).unwrap();
+                relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
+        }
+
+        if total_len >= 32768 {
+            println!("DEBUG - WS payload too large, aborting");
+            break 'outer;
         }
     }
 
-    // 3. Trojan 探测
-    if first_msg.len() >= 58 {
-        if let Some((host, port, offset)) = parse_trojan_request(&first_msg, &state.config.uuid) {
-            println!("DEBUG - Trojan auth OK, target={}:{}", host, port);
-            let ws = sender.reunite(receiver).unwrap();
-            relay_tcp(ws, host, port, &first_msg[offset..]).await;
-            return;
+    // 聚合失败，尝试将已收到的所有数据作为首包做最终判定
+    if !buf.is_empty() {
+        let total_len = buf.len();
+        if total_len >= 25 {
+            if let Some((host, port, consumed)) = parse_vmess_request(&buf, &state.config.uuid) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - VMESS auth OK, target={}:{}", host, port);
+                let ws = sender.reunite(receiver).unwrap();
+                relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
+        }
+        if total_len >= 58 {
+            if let Some((host, port, consumed)) = parse_trojan_request(&buf, &state.config.uuid) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - Trojan auth OK, target={}:{}", host, port);
+                let ws = sender.reunite(receiver).unwrap();
+                relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
+        }
+        if total_len >= 19 && buf[0] == 0 {
+            if let Some((host, port, consumed)) = parse_vless_request(&buf, &state.config.uuid) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - VLESS auth OK, target={}:{}", host, port);
+                let ws = sender.reunite(receiver).unwrap();
+                relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
+        }
+        if !buf.is_empty() && [1u8, 3, 4].contains(&buf[0]) {
+            if let Some((host, port, consumed)) = parse_shadowsocks_request(&buf) {
+                let rest = buf[consumed..].to_vec();
+                println!("DEBUG - SS target={}:{}", host, port);
+                let ws = sender.reunite(receiver).unwrap();
+                relay_tcp(ws, host, port, &rest).await;
+                return;
+            }
         }
     }
 
-    // 4. Shadowsocks 探测
-    if !first_msg.is_empty() && [1u8, 3, 4].contains(&first_msg[0]) {
-        if let Some((host, port, offset)) = parse_shadowsocks_request(&first_msg) {
-            println!("DEBUG - SS target={}:{}", host, port);
-            let ws = sender.reunite(receiver).unwrap();
-            relay_tcp(ws, host, port, &first_msg[offset..]).await;
-            return;
-        }
-    }
-
-    println!("DEBUG - Unknown protocol, head={:?}",
-        String::from_utf8_lossy(&first_msg[..first_msg.len().min(60)]));
+    println!(
+        "DEBUG - Unknown protocol, head={:?}",
+        String::from_utf8_lossy(&buf.iter().take(60).copied().collect::<Vec<u8>>())
+    );
 }
 
 async fn ws_handler(
@@ -651,11 +719,7 @@ async fn http_handler(State(state): State<Arc<AppState>>, uri: Uri) -> impl Into
     }
     if path == format!("/{}", state.config.sub_path) {
         let isp = get_isp().await;
-        *state.isp.lock().unwrap() = isp.clone();
         let (domain, tls, port) = get_ip_info(&state.config).await;
-        *state.current_domain.lock().unwrap() = domain.clone();
-        *state.tls.lock().unwrap() = tls.clone();
-        *state.current_port.lock().unwrap() = port;
         let name_part = if state.config.name.is_empty() { isp } else { format!("{}-{}", state.config.name, isp) };
         let tls_param = if tls == "tls" { "tls" } else { "none" };
         let ss_tls_param = if tls == "tls" { "tls;" } else { "" };
@@ -936,8 +1000,7 @@ async fn main() {
     println!("INFO - 🔒 TLS mode: {}", tls_mode);
     println!("INFO - 📡 External port: {}", pub_port);
     if state.config.domain.is_empty() || state.config.domain == "your-domain.com" {
-        *state.current_domain.lock().unwrap() = pub_ip.clone();
-        println!("INFO - 📝 Auto-set domain fallback to public IP");
+        println!("INFO - 📝 Domain not set, will auto-detect public IP on subscription request");
     }
     let app = Router::new()
         .route("/", get(http_handler))
@@ -957,5 +1020,32 @@ async fn main() {
     };
     let cf_token = state.config.cloudflared_token.clone();
     tokio::spawn(run_cloudflared(cf_token));
-    axum::serve(listener, app).await.unwrap();
+
+    // 优雅退出：Ctrl-C 时先关闭 listener，再终止 cloudflared
+    let serve_handle = axum::serve(listener, app);
+    tokio::pin!(serve_handle);
+
+    tokio::select! {
+        _ = &mut serve_handle => {
+            println!("INFO - server stopped");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            println!("INFO - received Ctrl-C, shutting down...");
+            // 终止 cloudflared 进程
+            kill_cloudflared().await;
+        }
+    }
+}
+
+/// 终止 cloudflared 进程
+async fn kill_cloudflared() {
+    let output = Command::new("pkill").arg("-f").arg("cloudflared").output().await;
+    match output {
+        Ok(o) if o.status.success() => println!("INFO - cloudflared killed"),
+        _ => {
+            // pkill 不可用时尝试 kill
+            let _ = Command::new("killall").arg("cloudflared").output().await;
+            println!("INFO - attempted to kill cloudflared via killall");
+        }
+    }
 }
